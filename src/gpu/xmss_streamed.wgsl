@@ -6,16 +6,13 @@ var<workgroup> shared_nodes: array<array<vec2<u32>, 3>, 256>;
 
 // The WOTS+C chain step always hashes one Keccak block and takes 20 output bytes.
 fn keccak_chain_digest(
-    in3: vec2<u32>, in4: vec2<u32>, s5_step: vec2<u32>, val: array<vec2<u32>, 3>,
+    in0: vec2<u32>, in1: vec2<u32>, in2: vec2<u32>, in3: vec2<u32>,
+    in4: vec2<u32>, in5: vec2<u32>, in6: vec2<u32>, in7: vec2<u32>,
 ) -> array<vec2<u32>, 3> {
-    // In round 0 only lanes 0..7 and the padding bit in lane 16 are nonzero inputs.
-    let in5 = s5_step | (val[0] << vec2<u32>(8u));
-    let in6 = (val[0] >> vec2<u32>(24u)) | (val[1] << vec2<u32>(8u));
-    let in7 = (val[1] >> vec2<u32>(24u)) | (val[2] << vec2<u32>(8u)) | vec2<u32>(0x01000000u, 0u);
     let pad80 = vec2<u32>(0u, 0x80000000u);
-    let c0_0 = pp_il0 ^ in5;
-    let c1_0 = pp_il1 ^ in6 ^ pad80;
-    let c2_0 = pp_il2 ^ in7;
+    let c0_0 = in0 ^ in5;
+    let c1_0 = in1 ^ in6 ^ pad80;
+    let c2_0 = in2 ^ in7;
     let c3_0 = in3;
     let c4_0 = in4;
 
@@ -25,9 +22,9 @@ fn keccak_chain_digest(
     let d3_0 = c2_0 ^ rol1(c4_0);
     let d4_0 = c3_0 ^ rol1(c0_0);
 
-    var a0  = pp_il0 ^ d0_0;
-    var a10 = rol1(pp_il1 ^ d1_0);
-    var a20 = rol_even(pp_il2 ^ d2_0, 31u);
+    var a0  = in0 ^ d0_0;
+    var a10 = rol1(in1 ^ d1_0);
+    var a20 = rol_even(in2 ^ d2_0, 31u);
     var a5  = rol_even(in3 ^ d3_0, 14u);
     var a15 = rol_odd(in4 ^ d4_0, 13u);
 
@@ -73,13 +70,10 @@ fn keccak_chain_digest(
         a20 ^= (~a21) & a22; a21 ^= (~a22) & a23; a22 ^= (~a23) & a24; a23 ^= (~a24) & r0; a24 ^= (~r0) & r1;
     }
 
-    // Carry Theta parities so their XORs can overlap Chi. One round per loop reduces register use.
-    var c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
-    var c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
-    var c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
-    var c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
-    var c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
-    for (var round: u32 = 1u; round < 23u; round++) {
+    // Rounds 1..22 (in-place Rho+Pi, 2-temp Chi)
+    for (var round: u32 = 1u; round < 23u; round += 1u) {
+        let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20; let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+        let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22; let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23; let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
         var d = c4 ^ rol1(c1); a0 ^= d; a5 ^= d; a10 ^= d; a15 ^= d; a20 ^= d;
         d = c0 ^ rol1(c2);     a1 ^= d; a6 ^= d; a11 ^= d; a16 ^= d; a21 ^= d;
         d = c1 ^ rol1(c3);     a2 ^= d; a7 ^= d; a12 ^= d; a17 ^= d; a22 ^= d;
@@ -95,7 +89,7 @@ fn keccak_chain_digest(
         a17 = rol_even(a11, 5u);  a11 = rol_even(a7, 3u);   a7  = rol_odd(a10, 1u);  a10 = t_pi;
 
         var r0 = a0; var r1 = a1;
-        a0 = (a0 ^ vec2<u32>(RC_EVEN[round], RC_ODD[round])) ^ ((~a1) & a2);
+        a0 ^= ((~a1) & a2) ^ vec2<u32>(RC_EVEN[round], RC_ODD[round]);
         a1 ^= (~a2) & a3; a2 ^= (~a3) & a4; a3 ^= (~a4) & r0; a4 ^= (~r0) & r1;
         r0 = a5; r1 = a6;
         a5 ^= (~a6) & a7; a6 ^= (~a7) & a8; a7 ^= (~a8) & a9; a8 ^= (~a9) & r0; a9 ^= (~r0) & r1;
@@ -105,20 +99,19 @@ fn keccak_chain_digest(
         a15 ^= (~a16) & a17; a16 ^= (~a17) & a18; a17 ^= (~a18) & a19; a18 ^= (~a19) & r0; a19 ^= (~r0) & r1;
         r0 = a20; r1 = a21;
         a20 ^= (~a21) & a22; a21 ^= (~a22) & a23; a22 ^= (~a23) & a24; a23 ^= (~a24) & r0; a24 ^= (~r0) & r1;
-
-        c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
-        c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
-        c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
-        c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
-        c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
     }
 
-    // Only the first 20 bytes leave round 23.
-    let b0_f = a0 ^ (c4 ^ rol1(c1));
-    let b1_f = rol_even(a6 ^ (c0 ^ rol1(c2)), 22u);
-    let b2_f = rol_odd(a12 ^ (c1 ^ rol1(c3)), 21u);
-    let b3_f = rol_odd(a18 ^ (c2 ^ rol1(c4)), 10u);
-    let b4_f = rol_even(a24 ^ (c3 ^ rol1(c0)), 7u);
+    let c0_f = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+    let c1_f = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+    let c2_f = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+    let c3_f = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+    let c4_f = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+
+    let b0_f = a0 ^ (c4_f ^ rol1(c1_f));
+    let b1_f = rol_even(a6 ^ (c0_f ^ rol1(c2_f)), 22u);
+    let b2_f = rol_odd(a12 ^ (c1_f ^ rol1(c3_f)), 21u);
+    let b3_f = rol_odd(a18 ^ (c2_f ^ rol1(c4_f)), 10u);
+    let b4_f = rol_even(a24 ^ (c3_f ^ rol1(c0_f)), 7u);
 
     return array<vec2<u32>, 3>(
         b0_f ^ ((~b1_f) & b2_f) ^ vec2<u32>(0u, 0x80008082u),
@@ -127,8 +120,6 @@ fn keccak_chain_digest(
     );
 }
 
-// Consume one of the 17 lanes of a Keccak rate block. A zero input squeezes
-// the old lane. Constant indices avoid spilling the two states to local memory.
 fn rate_lane(s: ptr<function, array<vec2<u32>, 25>>, pos: ptr<function, u32>, v: vec2<u32>) -> vec2<u32> {
     var out: vec2<u32>;
     switch *pos {
@@ -166,7 +157,12 @@ fn advance_chain(
     for (var step = 0u; step < 3u; step++) {
         // Split the two step bits across the even and odd halves of the address.
         let s5_step = vec2<u32>((step & 1u) << 4u, (step & 2u) << 3u);
-        val = keccak_chain_digest(s3_chain, s4_chain, s5_step, val);
+        val = keccak_chain_digest(
+                pp_il0, pp_il1, pp_il2, s3_chain, s4_chain,
+                s5_step | (val[0] << vec2<u32>(8u)),
+                (val[0] >> vec2<u32>(24u)) | (val[1] << vec2<u32>(8u)),
+                (val[1] >> vec2<u32>(24u)) | (val[2] << vec2<u32>(8u)) | vec2<u32>(0x01000000u, 0u),
+            );
     }
     return val;
 }
