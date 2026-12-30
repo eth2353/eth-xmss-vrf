@@ -195,14 +195,15 @@ fn absorb_half_shifted(
     pk: ptr<function, array<vec2<u32>, 25>>,
     pk_word: ptr<function, u32>,
     hw: vec2<u32>,
+    carry: ptr<function, vec2<u32>>,
 ) {
-    xor_half(pk, *pk_word, (hw & vec2<u32>(0x000000ffu)) << vec2<u32>(8u));
+    xor_half(pk, *pk_word, *carry | ((hw & vec2<u32>(0x000000ffu)) << vec2<u32>(8u)));
     *pk_word = *pk_word + 1u;
     if (*pk_word == 34u) {
         keccak_f1600(pk);
         *pk_word = 0u;
     }
-    xor_half(pk, *pk_word, hw >> vec2<u32>(8u));
+    *carry = hw >> vec2<u32>(8u);
 }
 
 fn wots_leaf(e: u32) -> array<vec2<u32>, 3> {
@@ -231,6 +232,8 @@ fn wots_leaf(e: u32) -> array<vec2<u32>, 3> {
     pk[2] = pp_il2;
     pk[3] = to_interleaved_hi((1u << 8u) | (kp << 16u));
     pk[4] = s4_kp;
+    // Combine adjacent shifted halves before touching the sponge.
+    var carry = vec2<u32>(0u);
     var pk_word: u32 = 10u;
 
     for (var i: u32 = 0u; i < 80u; i = i + 1u) {
@@ -260,14 +263,14 @@ fn wots_leaf(e: u32) -> array<vec2<u32>, 3> {
 
         let m = vec2<u32>(0x0000ffffu);
         let sh = vec2<u32>(16u);
-        absorb_half_shifted(&pk, &pk_word, val[0] & m);
-        absorb_half_shifted(&pk, &pk_word, val[0] >> sh);
-        absorb_half_shifted(&pk, &pk_word, val[1] & m);
-        absorb_half_shifted(&pk, &pk_word, val[1] >> sh);
-        absorb_half_shifted(&pk, &pk_word, val[2]);
+        absorb_half_shifted(&pk, &pk_word, val[0] & m, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[0] >> sh, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[1] & m, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[1] >> sh, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[2], &carry);
     }
 
-    xor_half(&pk, pk_word, vec2<u32>(0x00000100u, 0u));
+    xor_half(&pk, pk_word, carry | vec2<u32>(0x00000100u, 0u));
     pk[16].y ^= 0x80000000u;
     keccak_f1600(&pk);
     return digest_from_state(&pk);
