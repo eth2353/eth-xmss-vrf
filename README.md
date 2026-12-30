@@ -142,6 +142,43 @@ cargo bench --locked --features gpu --bench gpu_keygen  # XMSS + VRF GPU keygen 
 (cd bindings && cargo bench --locked -p proved --bench verify)  # Pure Rust vs. proved Linux asm verify
 ```
 
+### GPU tuning for leanXMSS
+
+The first hardware-backed XMSS call on a `GpuKeygen` context checks for a cached configuration.
+On a miss, it times the portable shader and a streamed WOTS+C implementation at 64, 128 and 256
+threads per first-pass workgroup. Each runs with several batch sizes up to the existing device
+limit. Software adapters keep the portable path. Opening a context and running leanVRF do not
+trigger calibration.
+
+Calibration uses fixed public test inputs, checks the reference against the CPU, and compares
+every candidate node against the reference. It checks cancellation between submissions without
+reporting artificial progress. The original configuration wins unless a candidate cuts median
+time per node by at least 5%. Among qualifying results within 2% of the fastest, prefer shorter batches to
+limit stalls, then fewer workgroups per node. Heavy GPU load can affect the decision.
+
+Each cache file stores only the kernel, workgroup width when applicable, and batch size. The
+filename depends on adapter and driver information reported by wgpu, backend, platform, crate
+version and shader sources. A cached streamed kernel must pass a CPU check before processing
+a caller's seed. Normal key generation retains its existing CPU checks.
+
+- The cache lives in `eth-xmss-vrf` under `%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS
+  or `$XDG_CACHE_HOME` (default `~/.cache`) on Linux. Delete the matching `xmss-*.txt` file and
+  reopen the context to calibrate again.
+- Set `ETH_XMSS_VRF_GPU_CACHE_DIR` to an absolute directory to override the location. An empty
+  value or an unavailable directory leaves the selection in memory for the life of the context.
+- Set `ETH_XMSS_VRF_GPU_AUTOTUNE=0` before first use to skip calibration and the cache and keep
+  the portable shader and original batch size.
+
+Run these release tests separately on an idle hardware GPU. The first bypasses the tuning
+cache, alternates seven comparisons over the last `2^21` leaves and checks every output. The
+second uses normal selection for a `b=29` key, times key generation after calibration and
+verifies a signature at the last leaf.
+
+```sh
+cargo test --release --locked --features gpu --lib bench_xmss_autotune -- --ignored --nocapture
+cargo test --release --locked --features gpu --lib bench_xmss_sustained -- --ignored --nocapture
+```
+
 ### NUC 14 (XMSS)
 
 NUC14 satisfies the requirements of EIP-7870.

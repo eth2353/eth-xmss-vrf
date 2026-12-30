@@ -177,7 +177,7 @@ jobs:
         run: |
           cargo clippy --release --features gpu --all-targets -- -D warnings
           cargo doc --release --features gpu --no-deps
-          cargo test --release --features gpu --lib gpu::tests
+          cargo test --release --features gpu --lib gpu::
           cargo clippy --manifest-path bindings/python-gpu/Cargo.toml --release --all-targets -- -D warnings
       - name: Test (with cross-package interop) and stubtest
         working-directory: bindings/python-gpu

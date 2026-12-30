@@ -1,8 +1,10 @@
 //! Cross-platform GPU key generation via `wgpu` (Vulkan, Metal, DX12) for both leanXMSS and
 //! leanVRF.
 //!
-//! One reusable [`GpuKeygen`] context compiles all compute pipelines once and executes bounded GPU
+//! A [`GpuKeygen`] context reuses compiled compute pipelines and executes bounded GPU
 //! submissions so individual dispatches stay well below OS GPU watchdog timeouts.
+
+mod tuning;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,13 @@ const XMSS_WGSL: &str = concat!(
     include_str!("xmss_common.wgsl"),
     "\n",
     include_str!("xmss.wgsl")
+);
+const XMSS_STREAMED_WGSL: &str = concat!(
+    include_str!("keccak.wgsl"),
+    "\n",
+    include_str!("xmss_common.wgsl"),
+    "\n",
+    include_str!("xmss_streamed.wgsl")
 );
 const XMSS_FOLD_WGSL: &str = concat!(
     include_str!("keccak.wgsl"),
@@ -179,18 +188,91 @@ fn write_staging_buffer(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kernel {
+    Portable,
+    Streamed(u32), // First-pass workgroup width, one leaf per thread.
+}
+
+#[derive(Clone)]
+struct XmssPlan {
+    kernel: Kernel,
+    batch: u32,
+    first: wgpu::ComputePipeline,
+    fold: wgpu::ComputePipeline,
+}
+
+impl XmssPlan {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        fold_layout: &wgpu::PipelineLayout,
+        kernel: Kernel,
+        batch: u32,
+    ) -> Self {
+        let (source, width) = match kernel {
+            Kernel::Portable => (XMSS_WGSL, None),
+            Kernel::Streamed(width) => (XMSS_STREAMED_WGSL, Some(("LEAVES", f64::from(width)))),
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("eth-xmss-keygen-shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let first = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("eth-xmss-keygen-pipeline"),
+            layout: Some(layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: width.as_slice(),
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let (fold_module, entry) = match kernel {
+            Kernel::Portable => {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("eth-xmss-fold-shader"),
+                    source: wgpu::ShaderSource::Wgsl(XMSS_FOLD_WGSL.into()),
+                });
+                (shader, "fold_level8_to_10")
+            }
+            Kernel::Streamed(_) => (module, "fold"),
+        };
+        let fold = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("eth-xmss-fold-pipeline"),
+            layout: Some(fold_layout),
+            module: &fold_module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            kernel,
+            batch,
+            first,
+            fold,
+        }
+    }
+}
+
 /// Reusable `wgpu` compute context for leanXMSS and leanVRF key generation.
+///
+/// The first hardware-backed XMSS call compares shader and batch configurations on public
+/// test data unless a cached selection exists. `ETH_XMSS_VRF_GPU_AUTOTUNE=0` retains the
+/// portable defaults. `ETH_XMSS_VRF_GPU_CACHE_DIR` overrides the per-user cache directory
+/// with an absolute path, or disables disk caching when empty.
 pub struct GpuKeygen {
-    adapter_name: String,
+    info: wgpu::AdapterInfo,
     backend_name: String,
-    software_adapter: bool,
-    discrete_gpu: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     bind_group_layout: wgpu::BindGroupLayout,
-    xmss_level8_bgl: wgpu::BindGroupLayout,
-    xmss_pipeline: wgpu::ComputePipeline,
-    xmss_fold_pipeline: wgpu::ComputePipeline,
+    xmss_fold_bgl: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    xmss_fold_layout: wgpu::PipelineLayout,
+    portable: XmssPlan,
+    selected: Mutex<Option<XmssPlan>>,
     vrf_pipeline: wgpu::ComputePipeline,
     device_error: Arc<Mutex<Option<String>>>,
     device_lost: Arc<AtomicBool>,
@@ -300,8 +382,8 @@ impl GpuKeygen {
             ],
         });
 
-        let xmss_level8_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("eth-xmss-level8-bgl"),
+        let xmss_fold_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("eth-xmss-fold-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -322,35 +404,16 @@ impl GpuKeygen {
 
         let xmss_fold_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("eth-xmss-fold-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&xmss_level8_bgl)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&xmss_fold_bgl)],
             immediate_size: 0,
         });
 
-        let xmss_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("eth-xmss-keygen-shader"),
-            source: wgpu::ShaderSource::Wgsl(XMSS_WGSL.into()),
-        });
-        let xmss_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("eth-xmss-keygen-pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &xmss_shader,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        let xmss_fold_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("eth-xmss-fold-shader"),
-            source: wgpu::ShaderSource::Wgsl(XMSS_FOLD_WGSL.into()),
-        });
-        let xmss_fold_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("eth-xmss-fold-pipeline"),
-            layout: Some(&xmss_fold_layout),
-            module: &xmss_fold_shader,
-            entry_point: Some("fold_level8_to_10"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let batch = if discrete_gpu {
+            MAX_XMSS_BATCH_NODES_DISCRETE
+        } else {
+            MAX_XMSS_BATCH_NODES_CONSERVATIVE
+        };
+        let portable = XmssPlan::new(&device, &pipeline_layout, &xmss_fold_layout, Kernel::Portable, batch);
 
         let vrf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("eth-vrf-keygen-shader"),
@@ -366,16 +429,16 @@ impl GpuKeygen {
         });
 
         let gpu = Self {
-            adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
-            software_adapter,
-            discrete_gpu,
+            info,
             device,
             queue,
             bind_group_layout,
-            xmss_level8_bgl,
-            xmss_pipeline,
-            xmss_fold_pipeline,
+            xmss_fold_bgl,
+            pipeline_layout,
+            xmss_fold_layout,
+            portable,
+            selected: Mutex::new(None),
             vrf_pipeline,
             device_error,
             device_lost,
@@ -393,7 +456,7 @@ impl GpuKeygen {
 
     /// Name of the active GPU device (e.g. `"NVIDIA GeForce RTX 5090"`).
     pub fn adapter_name(&self) -> &str {
-        &self.adapter_name
+        &self.info.name
     }
 
     /// Active `wgpu` backend name (e.g. `"Vulkan"`, `"Metal"`, `"Dx12"`).
@@ -403,19 +466,11 @@ impl GpuKeygen {
 
     /// Returns `true` if the active adapter is a CPU software emulator (e.g. `llvmpipe` or WARP).
     pub fn is_software_adapter(&self) -> bool {
-        self.software_adapter
-    }
-
-    fn xmss_batch_cap(&self) -> u32 {
-        if self.discrete_gpu {
-            MAX_XMSS_BATCH_NODES_DISCRETE
-        } else {
-            MAX_XMSS_BATCH_NODES_CONSERVATIVE
-        }
+        self.info.device_type == wgpu::DeviceType::Cpu
     }
 
     fn vrf_batch_cap(&self) -> u32 {
-        if self.discrete_gpu {
+        if self.info.device_type == wgpu::DeviceType::DiscreteGpu {
             MAX_VRF_BATCH_SUBTREES_DISCRETE
         } else {
             MAX_VRF_BATCH_SUBTREES_CONSERVATIVE
@@ -430,27 +485,21 @@ impl GpuKeygen {
         count: usize,
         progress: &mut BatchProgress<'_>,
     ) -> Result<Vec<[u8; N]>, Error> {
-        self.compute_xmss_cached_level_with_batch_cap(
-            pp,
-            seed,
-            0,
-            count,
-            self.xmss_batch_cap(),
-            progress,
-        )
+        let plan = self.xmss_plan(progress)?;
+        self.dispatch_xmss(&plan, pp, seed, 0, count, progress)
     }
 
-    fn compute_xmss_cached_level_with_batch_cap<const N: usize>(
+    fn dispatch_xmss<const N: usize>(
         &self,
+        plan: &XmssPlan,
         pp: &[u8; N],
         seed: &Seed,
         first_node: u32,
         count: usize,
-        max_batch_nodes: u32,
         progress: &mut BatchProgress<'_>,
     ) -> Result<Vec<[u8; N]>, Error> {
         assert_eq!(N, 20);
-        assert!(max_batch_nodes > 0 && max_batch_nodes <= 16_383);
+        assert!((1..=self.portable.batch).contains(&plan.batch));
         let end_node = u64::from(first_node).checked_add(count as u64);
         assert!(
             end_node.is_some_and(|e| e <= (1u64 << 22)),
@@ -461,26 +510,30 @@ impl GpuKeygen {
         }
         progress.check_cancelled()?;
         self.check_device_error()?;
-        let batch_cap = count.min(max_batch_nodes as usize);
+        let batch_cap = count.min(plan.batch as usize);
         let out_buf_bytes = (batch_cap * N) as u64;
-        // 4 level-8 nodes per level-10 node, each stored bit-interleaved as 6 u32s (24 B).
-        let level8_buf_bytes = (batch_cap * 4 * 24) as u64;
+        // The portable pass writes four level-8 roots per cached node, the streamed pass 256 level-2 roots.
+        // Both cover 1,024 leaves and store six u32s per intermediate root.
+        let (groups_per_node, roots_per_node, nodes_per_fold_group) = match plan.kernel {
+            Kernel::Portable => (4, 4, 64),
+            Kernel::Streamed(width) => (1_024 / width, 256, 1),
+        };
+        let intermediate_bytes = (batch_cap * roots_per_node * 24) as u64;
 
         let bufs = self.create_batch_buffers(XmssParams::BYTES, out_buf_bytes);
-        let level8_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-xmss-level8"),
-            size: level8_buf_bytes,
+        let intermediate = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("eth-xmss-intermediate"),
+            size: intermediate_bytes,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let pass1_bg =
-            self.create_params_storage_bg("eth-xmss-pass1-bg", &bufs.params_buf, &level8_buf);
+        let pass1_bg = self.create_params_storage_bg("eth-xmss-pass1-bg", &bufs.params_buf, &intermediate);
         let pass2_bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("eth-xmss-pass2-bg1"),
-            layout: &self.xmss_level8_bgl,
+            layout: &self.xmss_fold_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: level8_buf.as_entire_binding(),
+                resource: intermediate.as_entire_binding(),
             }],
         });
 
@@ -530,22 +583,22 @@ impl GpuKeygen {
             );
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("eth-xmss-level8-pass"),
+                    label: Some("eth-xmss-first-pass"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.xmss_pipeline);
+                pass.set_pipeline(&plan.first);
                 pass.set_bind_group(0, &pass1_bg, &[]);
-                pass.dispatch_workgroups(batch_u32 << 2, 1, 1);
+                pass.dispatch_workgroups(batch_u32 * groups_per_node, 1, 1);
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("eth-xmss-fold-pass"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.xmss_fold_pipeline);
+                pass.set_pipeline(&plan.fold);
                 pass.set_bind_group(0, &bufs.bind_group, &[]);
                 pass.set_bind_group(1, &pass2_bg1, &[]);
-                pass.dispatch_workgroups(batch_u32.div_ceil(64), 1, 1);
+                pass.dispatch_workgroups(batch_u32.div_ceil(nodes_per_fold_group), 1, 1);
             }
             encoder.copy_buffer_to_buffer(&bufs.storage_buf, 0, &bufs.readback_buf, 0, copy_bytes);
             let submission = self.queue.submit(Some(encoder.finish()));
@@ -773,12 +826,15 @@ impl GpuKeygen {
 
 #[cfg(test)]
 mod tests {
-    use super::GpuKeygen;
+    use super::{GpuKeygen, XmssPlan};
     use crate::keygen::BatchProgress;
     use crate::{CancelToken, Error, KeygenOptions, SEED_LEN, vrf, xmss};
 
     fn test_gpu() -> GpuKeygen {
-        GpuKeygen::new_allow_software().expect("GPU or software Vulkan adapter")
+        let gpu = GpuKeygen::new_allow_software().expect("GPU or software Vulkan adapter");
+        // Exercise the reference implementation without publishing test timings to a user cache.
+        *gpu.selected.lock().unwrap() = Some(gpu.portable.clone());
+        gpu
     }
 
     #[test]
@@ -811,7 +867,7 @@ mod tests {
         let high_first = (1u32 << 22) - 2;
         let mut progress = BatchProgress::new(2, KeygenOptions::new()).unwrap();
         let gpu_high = gpu
-            .compute_xmss_cached_level_with_batch_cap(&pp, &seed, high_first, 2, 2, &mut progress)
+            .dispatch_xmss(&gpu.portable, &pp, &seed, high_first, 2, &mut progress)
             .unwrap();
         for (i, node) in gpu_high.iter().enumerate() {
             let first_leaf = (high_first + i as u32) << 10;
@@ -948,6 +1004,10 @@ mod tests {
         let pp: [u8; 20] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(13));
 
         // XMSS: 10 level-10 nodes split across 4 batches (3 + 3 + 3 + 1).
+        let plan = XmssPlan {
+            batch: 3,
+            ..gpu.portable.clone()
+        };
         let mut p1 = BatchProgress::new(10, KeygenOptions::new()).unwrap();
         let xmss_single = gpu.compute_xmss_cached_level(&pp, &seed, 10, &mut p1).unwrap();
         let mut xmss_events = Vec::new();
@@ -956,9 +1016,7 @@ mod tests {
             KeygenOptions::new().with_progress(|done, total| xmss_events.push((done, total))),
         )
         .unwrap();
-        let xmss_multi = gpu
-            .compute_xmss_cached_level_with_batch_cap(&pp, &seed, 0, 10, 3, &mut p2)
-            .unwrap();
+        let xmss_multi = gpu.dispatch_xmss(&plan, &pp, &seed, 0, 10, &mut p2).unwrap();
         p2.into_final().finish().unwrap();
         assert_eq!(xmss_multi, xmss_single);
         assert_eq!(xmss_events.last().copied(), Some((10, 10)));
@@ -977,9 +1035,7 @@ mod tests {
                 .with_progress(move |_, _| token_cb.cancel()),
         )
         .unwrap();
-        let err = gpu
-            .compute_xmss_cached_level_with_batch_cap(&pp, &seed, 0, 10, 3, &mut p_cancel)
-            .unwrap_err();
+        let err = gpu.dispatch_xmss(&plan, &pp, &seed, 0, 10, &mut p_cancel).unwrap_err();
         assert_eq!(err, Error::Cancelled);
 
         // VRF: 10 level-11 nodes (fold_steps=1, 20 secret batches) split across 4 batches of 6

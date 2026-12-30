@@ -24,6 +24,18 @@ pip install "eth-xmss-vrf[gpu]"
 > is loaded into `eth-xmss-vrf`, callers must durably and atomically reserve each XMSS `leaf_index`
 > before signing — the library does not persist used leaf indices.
 
+## GPU tuning
+
+The first hardware-backed `xmss_keygen` call can take a few extra seconds to compare shaders
+and batch sizes. The Rust library caches the verified settings per adapter and driver. Calibration
+uses fixed public inputs and excludes them from progress callbacks. The cache holds only tuning
+settings. Software adapters and `vrf_keygen` skip calibration.
+
+Set `ETH_XMSS_VRF_GPU_CACHE_DIR` to an absolute directory for an isolated cache, or to an empty
+string for memory-only selection. Set `ETH_XMSS_VRF_GPU_AUTOTUNE=0` to keep the portable defaults.
+See [GPU tuning for leanXMSS](https://github.com/ethereum/eth-xmss-vrf#gpu-tuning-for-leanxmss)
+for the cache locations and benchmarks.
+
 ## Example
 
 One shared `GpuKeygen` context generates `(public_key, cache)` bytes on the GPU for both

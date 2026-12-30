@@ -1,0 +1,339 @@
+//! First-use leanXMSS calibration. Only public, synthetic inputs reach the benchmark.
+
+use std::path::Path;
+use std::sync::TryLockError;
+use std::time::{Duration, Instant};
+
+use super::{GpuKeygen, Kernel, MAX_XMSS_BATCH_NODES_CONSERVATIVE, MAX_XMSS_BATCH_NODES_DISCRETE, XmssPlan};
+use crate::keygen::{BatchProgress, verify_gpu_nodes};
+use crate::{Error, KeygenOptions, Seed, xmss};
+
+mod cache;
+
+const PP: [u8; 20] = *b"XMSS tuning test pp!";
+const SEED: Seed = *b"Public XMSS GPU calibration seed";
+const END: u32 = 1 << 22; // Last probe leaf is u32::MAX.
+const WARMUP: u32 = 32;
+const MAX_TRIAL: Duration = Duration::from_millis(500);
+// For equal batch sizes, break near-ties in order of increasing workgroups per node.
+const KERNELS: [Kernel; 4] = [
+    Kernel::Portable,
+    Kernel::Streamed(256),
+    Kernel::Streamed(128),
+    Kernel::Streamed(64),
+];
+
+// Keep the existing watchdog limits. The non-power-of-two option also covers devices
+// where power-of-two dispatches leave many compute units idle in the last wave.
+fn batches(limit: u32) -> &'static [u32] {
+    if limit == MAX_XMSS_BATCH_NODES_DISCRETE {
+        &[256, 340, 512, MAX_XMSS_BATCH_NODES_DISCRETE]
+    } else {
+        &[64, 128, MAX_XMSS_BATCH_NODES_CONSERVATIVE]
+    }
+}
+
+struct Trial {
+    plan: XmssPlan,
+    ns_per_node: [u128; 3],
+}
+
+fn winner(scores: &[(u32, u128)], baseline: u128) -> Option<usize> {
+    // Require a clear gain over the existing path. Prefer shorter dispatches within
+    // 2% of the best time to limit stalls under sustained load.
+    let fastest = scores.iter().map(|&(_, time)| time).filter(|&time| time > 0).min()?;
+    scores
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, time))| *time > 0 && time * 100 <= baseline * 95 && time * 100 <= fastest * 102)
+        .min_by_key(|(_, (batch, _))| *batch)
+        .map(|(index, _)| index)
+}
+
+impl GpuKeygen {
+    pub(super) fn xmss_plan(&self, progress: &mut BatchProgress<'_>) -> Result<XmssPlan, Error> {
+        // A cancellation callback can re-enter keygen. Never wait for calibration or
+        // hold this lock while running a caller's real key generation.
+        let mut selected = match self.selected.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(self.portable.clone()),
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        if let Some(plan) = &*selected {
+            return Ok(plan.clone());
+        }
+        let plan =
+            if self.is_software_adapter() || std::env::var_os("ETH_XMSS_VRF_GPU_AUTOTUNE").is_some_and(|v| v == "0") {
+                self.portable.clone()
+            } else {
+                self.select_plan(cache::path(&self.info).as_deref(), progress)?
+            };
+        *selected = Some(plan.clone());
+        Ok(plan)
+    }
+
+    fn select_plan(&self, path: Option<&Path>, progress: &mut BatchProgress<'_>) -> Result<XmssPlan, Error> {
+        progress.check_cancelled()?;
+        if let Some((kernel, batch)) = path.and_then(|path| cache::load(path, self.portable.batch)) {
+            // The on-disk choice is only a hint. Recheck a full high-index subtree
+            // against the CPU before the optional pipeline sees any key material.
+            if let Some(plan) = self.compile_candidate(kernel, batch) {
+                if kernel == Kernel::Portable {
+                    return Ok(plan);
+                }
+                let (nodes, _) = self.probe(&plan, 1, progress)?;
+                if nodes[0] == xmss::keygen::cached_subtree_root(&PP, &SEED, 32, (END - 1) << 10) {
+                    return Ok(plan);
+                }
+            }
+            self.check_device_error()?;
+            return Ok(self.portable.clone());
+        }
+
+        let plan = self.calibrate(progress)?;
+        progress.check_cancelled()?;
+        if let Some(path) = path {
+            let _ = cache::store(path, plan.kernel, plan.batch);
+        }
+        Ok(plan)
+    }
+
+    fn compile_candidate(&self, kernel: Kernel, batch: u32) -> Option<XmssPlan> {
+        if kernel == Kernel::Portable {
+            return Some(XmssPlan {
+                batch,
+                ..self.portable.clone()
+            });
+        }
+        // Unsupported optional pipelines must not poison the portable or VRF pipeline.
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let plan = XmssPlan::new(
+            &self.device,
+            &self.pipeline_layout,
+            &self.xmss_fold_layout,
+            kernel,
+            batch,
+        );
+        let errors = [validation, internal, oom].map(|scope| pollster::block_on(scope.pop()));
+        errors.iter().all(Option::is_none).then_some(plan)
+    }
+
+    fn probe(
+        &self,
+        plan: &XmssPlan,
+        count: u32,
+        progress: &mut BatchProgress<'_>,
+    ) -> Result<(Vec<[u8; 20]>, Duration), Error> {
+        progress.check_cancelled()?;
+        // Never charge these nodes to the caller's progress or time their callbacks.
+        let mut silent = BatchProgress::new(u64::from(count), KeygenOptions::new())?;
+        let start = Instant::now();
+        let nodes = self.dispatch_xmss(plan, &PP, &SEED, END - count, count as usize, &mut silent)?;
+        Ok((nodes, start.elapsed()))
+    }
+
+    fn calibrate(&self, progress: &mut BatchProgress<'_>) -> Result<XmssPlan, Error> {
+        let limit = self.portable.batch;
+        let (reference, _) = self.probe(&self.portable, limit, progress)?;
+        verify_gpu_nodes("leanXMSS calibration", &reference, progress, |idx| {
+            xmss::keygen::cached_subtree_root(&PP, &SEED, 32, (END - limit + idx as u32) << 10)
+        })?;
+
+        let mut trials = Vec::new();
+        for kernel in KERNELS {
+            progress.check_cancelled()?;
+            let Some(plan) = self.compile_candidate(kernel, limit) else {
+                continue;
+            };
+            // Warm up each pipeline before timing. A bad optional kernel is discarded.
+            let (warmup, elapsed) = self.probe(&plan, WARMUP, progress)?;
+            if warmup != reference[reference.len() - WARMUP as usize..] {
+                continue;
+            }
+            for &batch in batches(limit) {
+                // Skip long submissions on slower drivers before trying the full batch.
+                if kernel != Kernel::Portable && elapsed * batch > MAX_TRIAL * WARMUP {
+                    break;
+                }
+                trials.push(Trial {
+                    plan: XmssPlan { batch, ..plan.clone() },
+                    ns_per_node: [0; 3],
+                });
+            }
+        }
+        // Reverse the order between rounds to reduce sensitivity to boost clocks.
+        let mut invalid = Vec::new();
+        for round in 0..3 {
+            if round > 0 {
+                trials.reverse(); // The final round restores KERNELS order.
+            }
+            for trial in &mut trials {
+                if invalid.contains(&trial.plan.kernel) {
+                    continue;
+                }
+                let batch = trial.plan.batch;
+                let (nodes, duration) = self.probe(&trial.plan, batch, progress)?;
+                if nodes != reference[reference.len() - batch as usize..] {
+                    invalid.push(trial.plan.kernel);
+                } else {
+                    trial.ns_per_node[round] = duration.as_nanos() / u128::from(batch);
+                }
+            }
+        }
+
+        self.check_device_error()?;
+        // A mismatch at any batch size disqualifies the entire kernel.
+        trials.retain(|t| !invalid.contains(&t.plan.kernel));
+        let mut scores = Vec::new();
+        let mut baseline = None;
+        for trial in &mut trials {
+            trial.ns_per_node.sort_unstable();
+            let time = trial.ns_per_node[1];
+            scores.push((trial.plan.batch, time));
+            if trial.plan.kernel == Kernel::Portable && trial.plan.batch == limit {
+                baseline = Some(time);
+            }
+            #[cfg(test)]
+            eprintln!("{:?} x {}: {time} ns/node", trial.plan.kernel, trial.plan.batch);
+        }
+        let baseline = baseline.ok_or_else(|| Error::Gpu("leanXMSS portable calibration mismatch".into()))?;
+        Ok(match winner(&scores, baseline) {
+            Some(index) => trials.swap_remove(index).plan,
+            None => self.portable.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_gains_keep_the_baseline_and_close_results_favor_short_batches() {
+        assert_eq!(winner(&[], 100), None);
+        assert_eq!(winner(&[(256, 0), (512, 75)], 100), Some(1));
+        assert_eq!(winner(&[(256, 97), (1024, 100)], 100), None);
+        assert_eq!(winner(&[(256, 95), (1024, 100)], 100), Some(0));
+        assert_eq!(winner(&[(512, 81), (1024, 80)], 100), Some(0));
+        assert_eq!(winner(&[(512, 82), (1024, 80)], 100), Some(1));
+        assert_eq!(winner(&[(512, 81), (512, 80)], 100), Some(0));
+        assert_eq!(winner(&[(512, 82), (512, 80)], 100), Some(1));
+    }
+
+    #[test]
+    fn cancelled_and_reentrant_calls_do_not_publish_a_selection() {
+        let gpu = GpuKeygen::new_allow_software().unwrap();
+        let token = crate::CancelToken::new();
+        let options = KeygenOptions::new()
+            .with_cancel(token.clone())
+            .with_progress(|_, _| panic!("calibration produced a progress event"));
+        let mut progress = BatchProgress::new(1, options).unwrap();
+        token.cancel();
+        assert!(matches!(gpu.select_plan(None, &mut progress), Err(Error::Cancelled)));
+        assert!(gpu.selected.lock().unwrap().is_none());
+
+        // Reentrant calls during calibration must never block on their own lock.
+        let busy = gpu.selected.lock().unwrap();
+        let mut fresh = BatchProgress::new(1, KeygenOptions::new()).unwrap();
+        assert_eq!(gpu.xmss_plan(&mut fresh).unwrap().kernel, Kernel::Portable);
+        assert!(busy.is_none());
+    }
+
+    #[test]
+    fn streamed_widths_match_the_cpu_and_invalid_pipelines_are_isolated() {
+        let gpu = GpuKeygen::new_allow_software().unwrap();
+        let mut info = gpu.info.clone();
+        let id = cache::fingerprint(&info);
+        info.driver_info.push_str("test");
+        assert_ne!(cache::fingerprint(&info), id);
+        info = gpu.info.clone();
+        info.device_pci_bus_id.push_str("other");
+        assert_ne!(cache::fingerprint(&info), id);
+
+        let invalid = gpu.device.limits().max_compute_workgroup_size_x + 1;
+        assert!(gpu.compile_candidate(Kernel::Streamed(invalid), 2).is_none());
+        let mut progress = BatchProgress::new(
+            1,
+            KeygenOptions::new().with_progress(|_, _| panic!("synthetic progress")),
+        )
+        .unwrap();
+        let expected: Vec<_> = (END - 3..END)
+            .map(|idx| xmss::keygen::cached_subtree_root(&PP, &SEED, 32, idx << 10))
+            .collect();
+        for kernel in KERNELS {
+            let plan = gpu.compile_candidate(kernel, 2).expect("XMSS shader");
+            // Two batches, including a partial dispatch that reaches leaf u32::MAX.
+            let (nodes, _) = gpu.probe(&plan, 3, &mut progress).unwrap();
+            assert_eq!(nodes, expected, "{kernel:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "hardware GPU timing comparison"]
+    fn bench_xmss_autotune() {
+        let gpu = GpuKeygen::new().unwrap();
+        let mut progress = BatchProgress::new(1, KeygenOptions::new()).unwrap();
+        let start = Instant::now();
+        let plan = gpu.calibrate(&mut progress).unwrap();
+        println!(
+            "{} ({}): {:?} x {}, calibration {:.3} s",
+            gpu.adapter_name(),
+            gpu.backend_name(),
+            plan.kernel,
+            plan.batch,
+            start.elapsed().as_secs_f64()
+        );
+        const COUNT: u32 = 2_048;
+        let (expected, _) = gpu.probe(&gpu.portable, COUNT, &mut progress).unwrap();
+        for i in [0, plan.batch - 1, plan.batch, COUNT - 1] {
+            let first = (END - COUNT + i) << 10;
+            assert_eq!(
+                expected[i as usize],
+                xmss::keygen::cached_subtree_root(&PP, &SEED, 32, first)
+            );
+        }
+        let mut times = [[Duration::ZERO; 7]; 2];
+        for i in 0..7 {
+            for path in [i % 2, 1 - (i % 2)] {
+                let (nodes, elapsed) = gpu.probe([&gpu.portable, &plan][path], COUNT, &mut progress).unwrap();
+                assert_eq!(nodes.len(), expected.len());
+                for (idx, node) in nodes.iter().enumerate() {
+                    assert_eq!(*node, expected[idx], "mismatch at node {}", END - COUNT + idx as u32);
+                }
+                times[path][i] = elapsed;
+            }
+        }
+        let [base, chosen] = times.map(|mut samples| {
+            samples.sort_unstable();
+            samples[samples.len() / 2].as_secs_f64() * 1000.0
+        });
+        println!(
+            "2,048 cached nodes, median of 7: portable {base:.2} ms, selected {chosen:.2} ms, {:.3}x",
+            base / chosen
+        );
+    }
+
+    #[test]
+    #[ignore = "one eighth of a full key on a hardware GPU"]
+    fn bench_xmss_sustained() {
+        let gpu = GpuKeygen::new().unwrap();
+        let mut progress = BatchProgress::new(1, KeygenOptions::new()).unwrap();
+        let plan = gpu.xmss_plan(&mut progress).unwrap();
+        const B: u32 = 29;
+        let start = Instant::now();
+        let key = xmss::SecretKey::from_seed_gpu(&gpu, &SEED, B).unwrap();
+        let seconds = start.elapsed().as_secs_f64();
+        let message = [0x42; 40];
+        let signature = key.sign(&message, (1 << B) - 1).unwrap();
+        key.public_key().verify(&message, &signature).unwrap();
+        println!(
+            "leanXMSS b={B} on {} ({}) with {:?} x {} took {seconds:.3} s",
+            gpu.adapter_name(),
+            gpu.backend_name(),
+            plan.kernel,
+            plan.batch
+        );
+    }
+}
