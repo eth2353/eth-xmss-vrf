@@ -84,67 +84,35 @@ fn keccak_chain_digest(
         a20 ^= (~a21) & a22; a21 ^= (~a22) & a23; a22 ^= (~a23) & a24; a23 ^= (~a24) & r0; a24 ^= (~r0) & r1;
     }
 
-    // Rounds 1..22 (2-round unrolled, in-place Rho+Pi, 2-temp Chi)
-    for (var round: u32 = 1u; round < 23u; round = round + 2u) {
-        {
-            let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20; let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
-            let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22; let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23; let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
-            var d = c4 ^ rol1(c1); a0 ^= d; a5 ^= d; a10 ^= d; a15 ^= d; a20 ^= d;
-            d = c0 ^ rol1(c2);     a1 ^= d; a6 ^= d; a11 ^= d; a16 ^= d; a21 ^= d;
-            d = c1 ^ rol1(c3);     a2 ^= d; a7 ^= d; a12 ^= d; a17 ^= d; a22 ^= d;
-            d = c2 ^ rol1(c4);     a3 ^= d; a8 ^= d; a13 ^= d; a18 ^= d; a23 ^= d;
-            d = c3 ^ rol1(c0);     a4 ^= d; a9 ^= d; a14 ^= d; a19 ^= d; a24 ^= d;
+    // Rounds 1..22 (in-place Rho+Pi, 2-temp Chi)
+    for (var round: u32 = 1u; round < 23u; round += 1u) {
+        let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20; let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+        let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22; let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23; let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+        var d = c4 ^ rol1(c1); a0 ^= d; a5 ^= d; a10 ^= d; a15 ^= d; a20 ^= d;
+        d = c0 ^ rol1(c2);     a1 ^= d; a6 ^= d; a11 ^= d; a16 ^= d; a21 ^= d;
+        d = c1 ^ rol1(c3);     a2 ^= d; a7 ^= d; a12 ^= d; a17 ^= d; a22 ^= d;
+        d = c2 ^ rol1(c4);     a3 ^= d; a8 ^= d; a13 ^= d; a18 ^= d; a23 ^= d;
+        d = c3 ^ rol1(c0);     a4 ^= d; a9 ^= d; a14 ^= d; a19 ^= d; a24 ^= d;
 
-            let t_pi = rol1(a1);
-            a1  = rol_even(a6, 22u);  a6  = rol_even(a9, 10u);  a9  = rol_odd(a22, 30u); a22 = rol_odd(a14, 19u);
-            a14 = rol_even(a20, 9u);  a20 = rol_even(a2, 31u);  a2  = rol_odd(a12, 21u); a12 = rol_odd(a13, 12u);
-            a13 = rol_even(a19, 4u);  a19 = rol_even(a23, 28u); a23 = rol_odd(a15, 20u); a15 = rol_odd(a4, 13u);
-            a4  = rol_even(a24, 7u);  a24 = rol_even(a21, 1u);  a21 = rol_odd(a8, 27u);  a8  = rol_odd(a16, 22u);
-            a16 = rol_even(a5, 18u);  a5  = rol_even(a3, 14u);  a3  = rol_odd(a18, 10u); a18 = rol_odd(a17, 7u);
-            a17 = rol_even(a11, 5u);  a11 = rol_even(a7, 3u);   a7  = rol_odd(a10, 1u);  a10 = t_pi;
+        let t_pi = rol1(a1);
+        a1  = rol_even(a6, 22u);  a6  = rol_even(a9, 10u);  a9  = rol_odd(a22, 30u); a22 = rol_odd(a14, 19u);
+        a14 = rol_even(a20, 9u);  a20 = rol_even(a2, 31u);  a2  = rol_odd(a12, 21u); a12 = rol_odd(a13, 12u);
+        a13 = rol_even(a19, 4u);  a19 = rol_even(a23, 28u); a23 = rol_odd(a15, 20u); a15 = rol_odd(a4, 13u);
+        a4  = rol_even(a24, 7u);  a24 = rol_even(a21, 1u);  a21 = rol_odd(a8, 27u);  a8  = rol_odd(a16, 22u);
+        a16 = rol_even(a5, 18u);  a5  = rol_even(a3, 14u);  a3  = rol_odd(a18, 10u); a18 = rol_odd(a17, 7u);
+        a17 = rol_even(a11, 5u);  a11 = rol_even(a7, 3u);   a7  = rol_odd(a10, 1u);  a10 = t_pi;
 
-            var r0 = a0; var r1 = a1;
-            a0 ^= ((~a1) & a2) ^ vec2<u32>(RC_EVEN[round], RC_ODD[round]);
-            a1 ^= (~a2) & a3; a2 ^= (~a3) & a4; a3 ^= (~a4) & r0; a4 ^= (~r0) & r1;
-            r0 = a5; r1 = a6;
-            a5 ^= (~a6) & a7; a6 ^= (~a7) & a8; a7 ^= (~a8) & a9; a8 ^= (~a9) & r0; a9 ^= (~r0) & r1;
-            r0 = a10; r1 = a11;
-            a10 ^= (~a11) & a12; a11 ^= (~a12) & a13; a12 ^= (~a13) & a14; a13 ^= (~a14) & r0; a14 ^= (~r0) & r1;
-            r0 = a15; r1 = a16;
-            a15 ^= (~a16) & a17; a16 ^= (~a17) & a18; a17 ^= (~a18) & a19; a18 ^= (~a19) & r0; a19 ^= (~r0) & r1;
-            r0 = a20; r1 = a21;
-            a20 ^= (~a21) & a22; a21 ^= (~a22) & a23; a22 ^= (~a23) & a24; a23 ^= (~a24) & r0; a24 ^= (~r0) & r1;
-        }
-        {
-            let round1 = round + 1u;
-            let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20; let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
-            let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22; let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23; let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
-            var d = c4 ^ rol1(c1); a0 ^= d; a5 ^= d; a10 ^= d; a15 ^= d; a20 ^= d;
-            d = c0 ^ rol1(c2);     a1 ^= d; a6 ^= d; a11 ^= d; a16 ^= d; a21 ^= d;
-            d = c1 ^ rol1(c3);     a2 ^= d; a7 ^= d; a12 ^= d; a17 ^= d; a22 ^= d;
-            d = c2 ^ rol1(c4);     a3 ^= d; a8 ^= d; a13 ^= d; a18 ^= d; a23 ^= d;
-            d = c3 ^ rol1(c0);     a4 ^= d; a9 ^= d; a14 ^= d; a19 ^= d; a24 ^= d;
-
-            let t_pi = rol1(a1);
-            a1  = rol_even(a6, 22u);  a6  = rol_even(a9, 10u);  a9  = rol_odd(a22, 30u); a22 = rol_odd(a14, 19u);
-            a14 = rol_even(a20, 9u);  a20 = rol_even(a2, 31u);  a2  = rol_odd(a12, 21u); a12 = rol_odd(a13, 12u);
-            a13 = rol_even(a19, 4u);  a19 = rol_even(a23, 28u); a23 = rol_odd(a15, 20u); a15 = rol_odd(a4, 13u);
-            a4  = rol_even(a24, 7u);  a24 = rol_even(a21, 1u);  a21 = rol_odd(a8, 27u);  a8  = rol_odd(a16, 22u);
-            a16 = rol_even(a5, 18u);  a5  = rol_even(a3, 14u);  a3  = rol_odd(a18, 10u); a18 = rol_odd(a17, 7u);
-            a17 = rol_even(a11, 5u);  a11 = rol_even(a7, 3u);   a7  = rol_odd(a10, 1u);  a10 = t_pi;
-
-            var r0 = a0; var r1 = a1;
-            a0 ^= ((~a1) & a2) ^ vec2<u32>(RC_EVEN[round1], RC_ODD[round1]);
-            a1 ^= (~a2) & a3; a2 ^= (~a3) & a4; a3 ^= (~a4) & r0; a4 ^= (~r0) & r1;
-            r0 = a5; r1 = a6;
-            a5 ^= (~a6) & a7; a6 ^= (~a7) & a8; a7 ^= (~a8) & a9; a8 ^= (~a9) & r0; a9 ^= (~r0) & r1;
-            r0 = a10; r1 = a11;
-            a10 ^= (~a11) & a12; a11 ^= (~a12) & a13; a12 ^= (~a13) & a14; a13 ^= (~a14) & r0; a14 ^= (~r0) & r1;
-            r0 = a15; r1 = a16;
-            a15 ^= (~a16) & a17; a16 ^= (~a17) & a18; a17 ^= (~a18) & a19; a18 ^= (~a19) & r0; a19 ^= (~r0) & r1;
-            r0 = a20; r1 = a21;
-            a20 ^= (~a21) & a22; a21 ^= (~a22) & a23; a22 ^= (~a23) & a24; a23 ^= (~a24) & r0; a24 ^= (~r0) & r1;
-        }
+        var r0 = a0; var r1 = a1;
+        a0 ^= ((~a1) & a2) ^ vec2<u32>(RC_EVEN[round], RC_ODD[round]);
+        a1 ^= (~a2) & a3; a2 ^= (~a3) & a4; a3 ^= (~a4) & r0; a4 ^= (~r0) & r1;
+        r0 = a5; r1 = a6;
+        a5 ^= (~a6) & a7; a6 ^= (~a7) & a8; a7 ^= (~a8) & a9; a8 ^= (~a9) & r0; a9 ^= (~r0) & r1;
+        r0 = a10; r1 = a11;
+        a10 ^= (~a11) & a12; a11 ^= (~a12) & a13; a12 ^= (~a13) & a14; a13 ^= (~a14) & r0; a14 ^= (~r0) & r1;
+        r0 = a15; r1 = a16;
+        a15 ^= (~a16) & a17; a16 ^= (~a17) & a18; a17 ^= (~a18) & a19; a18 ^= (~a19) & r0; a19 ^= (~r0) & r1;
+        r0 = a20; r1 = a21;
+        a20 ^= (~a21) & a22; a21 ^= (~a22) & a23; a22 ^= (~a23) & a24; a23 ^= (~a24) & r0; a24 ^= (~r0) & r1;
     }
 
     let c0_f = a0 ^ a5 ^ a10 ^ a15 ^ a20;
@@ -227,14 +195,15 @@ fn absorb_half_shifted(
     pk: ptr<function, array<vec2<u32>, 25>>,
     pk_word: ptr<function, u32>,
     hw: vec2<u32>,
+    carry: ptr<function, vec2<u32>>,
 ) {
-    xor_half(pk, *pk_word, (hw & vec2<u32>(0x000000ffu)) << vec2<u32>(8u));
+    xor_half(pk, *pk_word, *carry | ((hw & vec2<u32>(0x000000ffu)) << vec2<u32>(8u)));
     *pk_word = *pk_word + 1u;
     if (*pk_word == 34u) {
         keccak_f1600(pk);
         *pk_word = 0u;
     }
-    xor_half(pk, *pk_word, hw >> vec2<u32>(8u));
+    *carry = hw >> vec2<u32>(8u);
 }
 
 fn wots_leaf(e: u32) -> array<vec2<u32>, 3> {
@@ -263,6 +232,8 @@ fn wots_leaf(e: u32) -> array<vec2<u32>, 3> {
     pk[2] = pp_il2;
     pk[3] = to_interleaved_hi((1u << 8u) | (kp << 16u));
     pk[4] = s4_kp;
+    // Combine adjacent shifted halves before touching the sponge.
+    var carry = vec2<u32>(0u);
     var pk_word: u32 = 10u;
 
     for (var i: u32 = 0u; i < 80u; i = i + 1u) {
@@ -292,14 +263,14 @@ fn wots_leaf(e: u32) -> array<vec2<u32>, 3> {
 
         let m = vec2<u32>(0x0000ffffu);
         let sh = vec2<u32>(16u);
-        absorb_half_shifted(&pk, &pk_word, val[0] & m);
-        absorb_half_shifted(&pk, &pk_word, val[0] >> sh);
-        absorb_half_shifted(&pk, &pk_word, val[1] & m);
-        absorb_half_shifted(&pk, &pk_word, val[1] >> sh);
-        absorb_half_shifted(&pk, &pk_word, val[2]);
+        absorb_half_shifted(&pk, &pk_word, val[0] & m, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[0] >> sh, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[1] & m, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[1] >> sh, &carry);
+        absorb_half_shifted(&pk, &pk_word, val[2], &carry);
     }
 
-    xor_half(&pk, pk_word, vec2<u32>(0x00000100u, 0u));
+    xor_half(&pk, pk_word, carry | vec2<u32>(0x00000100u, 0u));
     pk[16].y ^= 0x80000000u;
     keccak_f1600(&pk);
     return digest_from_state(&pk);
